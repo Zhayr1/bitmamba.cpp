@@ -39,14 +39,23 @@ namespace bitmamba {
                            const LoraSlot* lora,
                            float lora_scale) {
         int n = x.size();
-        std::vector<float> x_norm(n);
+        // Reusable scratch. This top-level call is single-threaded (the OMP
+        // parallelism lives strictly inside the row loop below), so `static`
+        // is safe across calls AND makes the buffers visible to the OMP workers
+        // — required because the row loop reads x_quant. Removes a malloc/free
+        // pair per call (~130 calls/token in decode).
+        static std::vector<float> x_norm;
+        if ((int)x_norm.size() < n) x_norm.resize(n);
         rms_norm(x, norm_w, x_norm);
 
         float max_abs = 0.0f;
-        for (float v : x_norm) max_abs = std::max(max_abs, std::abs(v));
+        for (int j = 0; j < n; ++j) max_abs = std::max(max_abs, std::abs(x_norm[j]));
         float scale_x = 127.0f / (max_abs + 1e-5f);
-        
-        std::vector<int8_t> x_quant(n + 32, 0); 
+
+        // +32 SIMD tail pad. Only indices [0, n) are ever read by the matmul,
+        // so on reuse the stale padding region is harmless (zeroed on growth).
+        static std::vector<int8_t> x_quant;
+        if ((int)x_quant.size() < n + 32) x_quant.assign(n + 32, 0);
         
         __m256 scale_v = _mm256_set1_ps(scale_x);
         __m256 min_v = _mm256_set1_ps(-128.0f);
@@ -66,7 +75,8 @@ namespace bitmamba {
         }
 
         __m256i ones_16 = _mm256_set1_epi16(1);
-        
+        __m256i ones_u8 = _mm256_set1_epi8(1);
+
         int cols = w.cols;
         int packed_stride = (cols + 3) / 4; 
         const uint8_t* packed_ptr = w.packed_data.data();
@@ -81,31 +91,27 @@ namespace bitmamba {
                 // LUT OPTIMIZATION:
                 // Read 8 packed bytes (32 weights)
                 const uint8_t* p = packed_ptr + row_offset + c/4;
-                
-                // Unpack using Table (much faster than bit shifts)
-                alignas(32) int8_t w_temp[32];
-                uint32_t* w_ptr32 = (uint32_t*)w_temp;
-                
-                // Manual unroll for speed
-                w_ptr32[0] = UNPACK_LUT[p[0]];
-                w_ptr32[1] = UNPACK_LUT[p[1]];
-                w_ptr32[2] = UNPACK_LUT[p[2]];
-                w_ptr32[3] = UNPACK_LUT[p[3]];
-                w_ptr32[4] = UNPACK_LUT[p[4]];
-                w_ptr32[5] = UNPACK_LUT[p[5]];
-                w_ptr32[6] = UNPACK_LUT[p[6]];
-                w_ptr32[7] = UNPACK_LUT[p[7]];
-                
-                __m256i w_vec = _mm256_load_si256((__m256i*)w_temp);
+
+                // Unpack 32 ternary weights via the byte LUT, but assemble the
+                // vector with register inserts instead of storing 8 dwords to a
+                // stack buffer and reloading it. The reload aliases the partial
+                // stores and cannot store-forward, stalling the load; setr_epi32
+                // avoids that round-trip. Bit-identical to the load path.
+                __m256i w_vec = _mm256_setr_epi32(
+                    (int)UNPACK_LUT[p[0]], (int)UNPACK_LUT[p[1]],
+                    (int)UNPACK_LUT[p[2]], (int)UNPACK_LUT[p[3]],
+                    (int)UNPACK_LUT[p[4]], (int)UNPACK_LUT[p[5]],
+                    (int)UNPACK_LUT[p[6]], (int)UNPACK_LUT[p[7]]);
                 __m256i x_vec = _mm256_loadu_si256((__m256i*)&x_quant[c]);
-                
+
                 __m256i prod = _mm256_sign_epi8(x_vec, w_vec);
-                
-                __m256i prod_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(prod));
-                __m256i prod_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(prod, 1));
-                
-                acc_vec = _mm256_add_epi32(acc_vec, _mm256_madd_epi16(prod_lo, ones_16));
-                acc_vec = _mm256_add_epi32(acc_vec, _mm256_madd_epi16(prod_hi, ones_16));
+
+                // Reduce the 32 signed products to int32 lanes. maddubs(1, prod)
+                // pairwise-adds into 16×int16 in one op; madd by 1 widens to
+                // 8×int32. Same integer sum as the cvt+madd path (addition is
+                // associative), ranges fit int16 — but ~half the reduction ops.
+                __m256i pair16 = _mm256_maddubs_epi16(ones_u8, prod);
+                acc_vec = _mm256_add_epi32(acc_vec, _mm256_madd_epi16(pair16, ones_16));
             }
             
             int32_t temp_acc[8];
@@ -206,6 +212,7 @@ namespace bitmamba {
         }
 
         const __m256i ones_16    = _mm256_set1_epi16(1);
+        const __m256i ones_u8    = _mm256_set1_epi8(1);
         const int     packed_stride = (n + 3) / 4;
         const uint8_t* packed_ptr   = w.packed_data.data();
         const int     row_pad       = n + 32;
@@ -223,27 +230,24 @@ namespace bitmamba {
             int c = 0;
             for (; c <= n - 32; c += 32) {
                 const uint8_t* p = packed_ptr + row_offset + c / 4;
-                alignas(32) int8_t w_temp[32];
-                uint32_t* w_ptr32 = (uint32_t*)w_temp;
-                w_ptr32[0] = UNPACK_LUT[p[0]];
-                w_ptr32[1] = UNPACK_LUT[p[1]];
-                w_ptr32[2] = UNPACK_LUT[p[2]];
-                w_ptr32[3] = UNPACK_LUT[p[3]];
-                w_ptr32[4] = UNPACK_LUT[p[4]];
-                w_ptr32[5] = UNPACK_LUT[p[5]];
-                w_ptr32[6] = UNPACK_LUT[p[6]];
-                w_ptr32[7] = UNPACK_LUT[p[7]];
-                __m256i w_vec = _mm256_load_si256((__m256i*)w_temp);
+                // Register-assembled unpack (see bitlinear_forward): avoids the
+                // stack store/reload store-forwarding stall. Hoisted out of the
+                // per-token loop, so it runs once per (row, 32-col) chunk.
+                __m256i w_vec = _mm256_setr_epi32(
+                    (int)UNPACK_LUT[p[0]], (int)UNPACK_LUT[p[1]],
+                    (int)UNPACK_LUT[p[2]], (int)UNPACK_LUT[p[3]],
+                    (int)UNPACK_LUT[p[4]], (int)UNPACK_LUT[p[5]],
+                    (int)UNPACK_LUT[p[6]], (int)UNPACK_LUT[p[7]]);
 
                 // For every token, dot this 32-wide weight chunk with the token's x_quant chunk.
                 for (int t = 0; t < T; ++t) {
                     const int8_t* xq = X_quant.data() + (size_t)t * row_pad + c;
                     __m256i x_vec = _mm256_loadu_si256((const __m256i*)xq);
                     __m256i prod  = _mm256_sign_epi8(x_vec, w_vec);
-                    __m256i p_lo  = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(prod));
-                    __m256i p_hi  = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(prod, 1));
-                    acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(p_lo, ones_16));
-                    acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(p_hi, ones_16));
+                    // maddubs pairwise-add + madd widen: half the reduction ops,
+                    // same integer sum (see bitlinear_forward).
+                    __m256i pair16 = _mm256_maddubs_epi16(ones_u8, prod);
+                    acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(pair16, ones_16));
                 }
             }
 

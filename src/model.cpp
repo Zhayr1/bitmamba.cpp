@@ -30,17 +30,30 @@ namespace bitmamba {
         float max_logit = -1e9;
         for (float l : logits) if (l > max_logit) max_logit = l;
         double sum_exp = 0.0;
-        std::vector<TokenProb> probs(vocab_size);
+        static std::vector<TokenProb> probs;
+        probs.resize(vocab_size);
         for (int i = 0; i < vocab_size; ++i) {
             probs[i].id = i;
             probs[i].val = expf(logits[i] - max_logit);
             sum_exp += probs[i].val;
         }
         for (int i = 0; i < vocab_size; ++i) probs[i].val /= sum_exp;
-        std::sort(probs.begin(), probs.end(),
-                  [](const TokenProb& a, const TokenProb& b) { return a.val > b.val; });
 
-        int n_probs = vocab_size;
+        // top_k is a hard upper bound on the final n_probs, and min_p/top_p only
+        // shrink it further — so the sampled set always lies within the top
+        // top_k by probability. We therefore only need those sorted; min_p/top_p
+        // applied over that prefix yield a result identical to sorting all
+        // vocab_size entries. Falls back to a full sort when top_k is unset.
+        auto cmp = [](const TokenProb& a, const TokenProb& b) { return a.val > b.val; };
+        int sorted_len = vocab_size;
+        if (top_k > 0 && top_k < vocab_size) {
+            sorted_len = top_k;
+            std::partial_sort(probs.begin(), probs.begin() + sorted_len, probs.end(), cmp);
+        } else {
+            std::sort(probs.begin(), probs.begin() + vocab_size, cmp);
+        }
+
+        int n_probs = sorted_len;
         if (min_p > 0.0f) {
             float thr = probs[0].val * min_p;
             for (int i = 1; i < n_probs; ++i)
@@ -220,14 +233,18 @@ namespace bitmamba {
                 current_x[j] += next_x[j];
         }
 
-        std::vector<float> final_feat(config.d_model);
+        // Reusable scratch (decode loop is serial here). Exact sizes — both are
+        // passed on to routines that read .size() as a dimension.
+        static std::vector<float> final_feat;
+        final_feat.resize(config.d_model);
         rms_norm(current_x, norm_f, final_feat);
 
-        std::vector<float> logits(config.vocab_size);
+        static std::vector<float> logits;
+        logits.resize(config.vocab_size);
         bitlinear_forward(final_feat, lm_head, lm_head_norm, logits);
 
         // Repetition penalty
-        std::vector<int> protected_tokens = {50256, 198, 628, 13};
+        static const std::vector<int> protected_tokens = {50256, 198, 628, 13};
         for (int past_token : history) {
             bool is_prot = false;
             for (int p : protected_tokens) if (p == past_token) { is_prot = true; break; }

@@ -23,7 +23,11 @@ namespace bitmamba {
                              const LoraSlot* lora_in_proj,
                              const LoraSlot* lora_out_proj,
                              float lora_scale) {
-        std::vector<float> proj_out(in_proj.rows);
+        // Reusable scratch — decode calls step() serially per layer, so static
+        // buffers avoid a malloc/free pair per layer per token. Sized exactly
+        // (dims are constant across layers) so no realloc after the first call.
+        static std::vector<float> proj_out;
+        proj_out.resize(in_proj.rows);
         bitlinear_forward(u, in_proj, in_proj_norm, proj_out,
                           lora_in_proj, lora_scale);
 
@@ -33,8 +37,13 @@ namespace bitmamba {
         float* ptr_C  = proj_out.data() + 2 * d_inner + n_heads;
         float* ptr_dt = proj_out.data() + 2 * d_inner + 2 * n_heads;
 
-        std::vector<float> y(d_inner);
+        static std::vector<float> y;
+        y.resize(d_inner);
 
+        // Parallel across heads: the per-head conv+SSM scan does ~head_dim×2
+        // transcendental (silu) evals plus softplus/exp, which is enough real
+        // work to outweigh the fork/join cost. Heads write disjoint idx ranges,
+        // so the result matches the serial order.
         #pragma omp parallel for
         for (int h = 0; h < n_heads; ++h) {
             float dt_val = softplus(ptr_dt[h] + dt_bias.data[h]);
