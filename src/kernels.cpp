@@ -6,6 +6,23 @@
 
 namespace bitmamba {
 
+    // Accumulate sum(x[i]·w[i]) for a 32-lane signed int8 product `prod` into the
+    // 8×int32 lanes of `acc`. When the build target has VNNI, VPDPBUSD fuses the
+    // pairwise multiply-add-accumulate into a single op; otherwise it falls back
+    // to maddubs+madd. Both produce the identical integer sum (associativity;
+    // intermediate ranges fit int16, no saturation). `ones_u8` must be epi8(1)
+    // and `ones_16` epi16(1).
+    static inline __m256i bm_dot_accumulate(__m256i acc, __m256i prod,
+                                            __m256i ones_u8, __m256i ones_16) {
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
+        (void)ones_16;
+        return _mm256_dpbusd_epi32(acc, ones_u8, prod);
+#else
+        __m256i pair16 = _mm256_maddubs_epi16(ones_u8, prod);
+        return _mm256_add_epi32(acc, _mm256_madd_epi16(pair16, ones_16));
+#endif
+    }
+
     void rms_norm(const std::vector<float>& x, const Tensor& weight, std::vector<float>& out) {
         float sum_sq = 0.0f;
         int size = x.size();
@@ -105,13 +122,7 @@ namespace bitmamba {
                 __m256i x_vec = _mm256_loadu_si256((__m256i*)&x_quant[c]);
 
                 __m256i prod = _mm256_sign_epi8(x_vec, w_vec);
-
-                // Reduce the 32 signed products to int32 lanes. maddubs(1, prod)
-                // pairwise-adds into 16×int16 in one op; madd by 1 widens to
-                // 8×int32. Same integer sum as the cvt+madd path (addition is
-                // associative), ranges fit int16 — but ~half the reduction ops.
-                __m256i pair16 = _mm256_maddubs_epi16(ones_u8, prod);
-                acc_vec = _mm256_add_epi32(acc_vec, _mm256_madd_epi16(pair16, ones_16));
+                acc_vec = bm_dot_accumulate(acc_vec, prod, ones_u8, ones_16);
             }
             
             int32_t temp_acc[8];
@@ -244,10 +255,7 @@ namespace bitmamba {
                     const int8_t* xq = X_quant.data() + (size_t)t * row_pad + c;
                     __m256i x_vec = _mm256_loadu_si256((const __m256i*)xq);
                     __m256i prod  = _mm256_sign_epi8(x_vec, w_vec);
-                    // maddubs pairwise-add + madd widen: half the reduction ops,
-                    // same integer sum (see bitlinear_forward).
-                    __m256i pair16 = _mm256_maddubs_epi16(ones_u8, prod);
-                    acc[t] = _mm256_add_epi32(acc[t], _mm256_madd_epi16(pair16, ones_16));
+                    acc[t] = bm_dot_accumulate(acc[t], prod, ones_u8, ones_16);
                 }
             }
 

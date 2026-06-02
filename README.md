@@ -56,6 +56,29 @@ cmake --build build
 
 The executable will be located at `build/bitmamba`.
 
+#### Target ISA (`BITMAMBA_ISA`)
+
+The matmul kernel compiles a single-instruction int8 dot-product (`VPDPBUSD`)
+when the target supports AVX-VNNI, falling back to an AVX2 `maddubs` path
+otherwise. Select the feature level with `-DBITMAMBA_ISA`:
+
+| Value | Flags | Use |
+| --- | --- | --- |
+| `native` *(default)* | `-march=native` | Build == run machine. Picks up AVX-VNNI automatically on Alder Lake+ / Zen4+. Best local performance. |
+| `avx2` | `-march=x86-64-v3` | Portable AVX2+FMA+BMI2 binary (no VNNI). Use when cross-building or shipping one binary to mixed CPUs. |
+| `avxvnni` | `+ -mavxvnni` | Force the VNNI kernel on a portable v3 baseline. |
+| `avx512` | `+ AVX-512 VNNI` | AVX-512 capable servers. |
+
+```bash
+# portable binary that still runs the VNNI kernel where the CPU has it:
+cmake -B build -DBITMAMBA_ISA=avxvnni
+cmake --build build
+```
+
+> Tip: this is single-thread compute that scales with cores. Set
+> `OMP_NUM_THREADS` to the number of physical cores on the deployment VM (e.g.
+> `OMP_NUM_THREADS=2` on a 2-vCPU instance) to avoid hyperthread oversubscription.
+
 ### Option 2: Quick Build (Manual)
 
 If you prefer `g++`:
