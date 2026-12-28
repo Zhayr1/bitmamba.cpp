@@ -1,12 +1,14 @@
 #include <chrono>
+#include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <random>
 #include <string>
 #include <vector>
 
-#include "../src/tokenizer.h"
+#include "tokenizer.h"
 #include "bitmamba/model.h"
 #include "bitmamba/utils.h"
 
@@ -21,8 +23,6 @@ static gten::GPT2Tokenizer load_tokenizer(const std::string &vocab_file_path) {
   }
   return gten::GPT2Tokenizer{vin};
 }
-
-#include <immintrin.h>
 
 // ---------------------------------------------------------------------------
 // Named-flag scanner
@@ -313,10 +313,11 @@ int main(int argc, char **argv) {
       // 3. Tokenize the new turn
       auto turn_ids = tokenizer.encode(chat_text);
 
-      // 4. Prefill — feed tokens into SSM state without generating
-      for (size_t i = 0; i < turn_ids.size() - 1; ++i) {
-        model.forward_step(turn_ids[i], history, 1.0f, 0.0f, 0.0f, 1.0f, 0);
-        history.push_back(turn_ids[i]);
+      // 4. Prefill — feed tokens into SSM state without generating (batched)
+      if (turn_ids.size() > 1) {
+        model.prefill_tokens(turn_ids.data(), turn_ids.size() - 1);
+        for (size_t i = 0; i < turn_ids.size() - 1; ++i)
+          history.push_back(turn_ids[i]);
       }
       int current = turn_ids.back();
       history.push_back(current);
@@ -364,9 +365,9 @@ int main(int argc, char **argv) {
 
       // 6. Close the assistant turn in SSM state
       auto end_ids = tokenizer.encode("<|im_end|>\n");
-      for (auto id : end_ids) {
-        model.forward_step(id, history, 1.0f, 0.0f, 0.0f, 1.0f, 0);
-        history.push_back(id);
+      if (!end_ids.empty()) {
+        model.prefill_tokens(end_ids.data(), end_ids.size());
+        for (auto id : end_ids) history.push_back(id);
       }
     }
     return 0;
@@ -389,31 +390,11 @@ int main(int argc, char **argv) {
                 << " tokens (matches mamba-3 / GPU windowed eval)" << std::endl;
 
     auto ppl_start = std::chrono::high_resolution_clock::now();
-    double total_log_prob = 0.0;
-    std::vector<int> history;
-
-    // We evaluate the probability of prompt_ids[i+1] given the context up to prompt_ids[i]
-    for (size_t i = 0; i < prompt_ids.size() - 1; ++i) {
-      if (ppl_window_size > 0 && i > 0 &&
-          (i % (size_t)ppl_window_size) == 0) {
-        model.reset_states();
-      }
-      int current_tok = prompt_ids[i];
-      int target_tok  = prompt_ids[i+1];
-      
-      // Calculate log-prob of the target token
-      auto [rank, lp] = model.compute_log_prob(current_tok, target_tok);
-      total_log_prob += lp;
-      
-      if (!is_clean && (i + 1) % 100 == 0) {
-        std::cerr << "[INFO] Processed " << (i + 1) << "/" << (prompt_ids.size() - 1) 
-                  << " tokens. Current PPL: " << exp(-total_log_prob / (i + 1)) << "\r";
-      }
-    }
-    
+    double total_log_prob = model.compute_sequence_log_prob(
+        prompt_ids.data(), prompt_ids.size(), ppl_window_size, !is_clean);
     if (!is_clean) std::cerr << std::endl;
 
-    double avg_nll = -total_log_prob / (prompt_ids.size() - 1);
+    double avg_nll = -total_log_prob / (double)(prompt_ids.size() - 1);
     double perplexity = exp(avg_nll);
     
     auto ppl_end = std::chrono::high_resolution_clock::now();
@@ -453,21 +434,14 @@ int main(int argc, char **argv) {
       return 1;
     }
 
-    // Prefill context tokens (build up SSM state)
-    std::vector<int> history;
-    for (int i = 0; i < context_len - 1; ++i) {
-      model.prefill_step(prompt_ids[i]);
-      history.push_back(prompt_ids[i]);
+    // Prefill context tokens (batched)
+    if (context_len > 1) {
+      model.prefill_tokens(prompt_ids.data(), (size_t)(context_len - 1));
     }
 
-    // Score each completion token sequentially
-    double total_lp = 0.0;
-    int current = prompt_ids[context_len - 1];
-    for (int i = context_len; i < total_len; ++i) {
-      auto [rank, lp] = model.compute_log_prob(current, prompt_ids[i]);
-      total_lp += lp;
-      current = prompt_ids[i];
-    }
+    // Score completion tokens via batched tiled GEMM
+    double total_lp = model.compute_sequence_log_prob(
+        prompt_ids.data() + (context_len - 1), (size_t)(completion_len + 1), 0, false);
 
     double avg_lp = total_lp / completion_len;
     std::cout << "[LOGPROB] Tokens: " << completion_len

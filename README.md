@@ -7,32 +7,47 @@ This library is designed for efficient inference using **BitMamba2** models with
 [![Hugging Face 1B](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-1B%20Model-FFD21E)](https://huggingface.co/Zhayr1/BitMamba-2-1B)
 [![Hugging Face 255M](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-255M%20Model-FFD21E)](https://huggingface.co/Zhayr1/BitMamba-2-0.25B)
 
+## Performance (Intel Core i3-12100F, 4 physical cores, CPU-only)
+
+| Model | Decode Speed | Batched Prefill / PPL | Peak Resident RAM (`mmap`) | Disk Size (FP32 / INT8 embed) |
+|---|---:|---:|---:|---:|
+| **BitMamba-2 255M** | **~510–616 tok/s** | **~2,190 tok/s** | **~60–63 MB** | 247 MB / 100 MB |
+| **BitMamba-2 1B** | **~139–140 tok/s** | **~600 tok/s** | **~233–238 MB** | 615 MB / 321 MB |
+
+### Engine Highlights
+- **SIMD-striped 2-bit ternary GEMV/GEMM:** Repacks 2-bit weights at load time into 64-byte-aligned blocks for shuffle-free 4-row unrolled **AVX-VNNI** (`vpdpbusd`), **AVX2** (`vpmaddubsw`), **ARM64 NEON** (`vdotq_s32` dotprod + fallback), and portable scalar C++ execution.
+- **Zero-copy `mmap` loader:** Demand-pages the embedding table (`MADV_RANDOM`) and releases packed layer pages after repacking (`MADV_DONTNEED`), cutting peak RAM by **62–76%**. Supports FP32 (`type 0`), FP16 (`type 4`), and per-row INT8 (`type 5`) embeddings.
+- **Zero per-token heap allocations:** Reusable 64-byte-aligned `ScratchBuffer`, transposed ring-buffer Conv1D + vectorized AVX2 SiLU/SSM, O(1) repetition penalty stamping, and logit-threshold sampling.
+- **Tiled 8-token batched GEMM:** Accelerates prompt prefill, `perplexity`, and `logprob` evaluation while preserving full compatibility with **RYS**, **CPU LoRA**, and the **Python/FastAPI servers**.
+
 ## Requirements and compatibility
 
-⚠️ Hardware Requirements: This C++ implementation utilizes AVX2 SIMD instructions for high-performance inference on x86 CPUs (Intel/AMD).
-
-Supported: Intel Haswell (4th Gen) or newer, AMD Ryzen.
-
-Not currently supported: ARM devices (Raspberry Pi, Apple Silicon, Android) require a port to NEON intrinsics.
-
-Note: The architectural efficiency (250MB RAM usage) makes it theoretically ideal for Edge devices, but this specific demo code is optimized for x86 desktops.
+- **x86-64:** AVX2 + FMA (Intel Haswell / AMD Zen or newer); automatically uses AVX-VNNI / AVX-512-VNNI when available (or controlled via `-DBITMAMBA_ISA`).
+- **ARM64:** NEON (Apple Silicon, Raspberry Pi 4/5, Jetson, Graviton, Android), automatically using `SDOT` on ARMv8.2-dotprod CPUs.
+- **Other CPUs:** Portable scalar C++ fallback.
+- **OS:** Linux, macOS, and Windows (MSVC/CMake).
 
 ## Usage Instructions
 
-### 1. Exporting the Model
+### 1. Exporting & Shrinking the Model
 
-Use the `scripts/export_bin.py` script to convert your PyTorch/JAX checkpoints to the optimized C++ binary format.
+Use `scripts/export_bin.py` to convert your PyTorch/JAX checkpoints to the optimized C++ binary format (optionally shrinking `embed.weight` to `fp16` or per-row `int8`):
 
 **Arguments:**
 
 - `--version`: Model version to export (`1b` or `250m`).
 - `--ckpt_path`: Path to the checkpoint file (`.msgpack`).
 - `--output_name`: Output binary filename.
+- `--embed-dtype`: `fp32` (default), `fp16`, or `int8`.
+- `--repack-embed-bin`: Repack embeddings of an existing `.bin` directly without needing `.msgpack`.
 
 #### Example for 1B version:
 
 ```bash
-python3 scripts/export_bin.py --version 1b --ckpt_path ./bitmamba_1b.msgpack --output_name bitmamba_1b.bin
+python3 scripts/export_bin.py --version 1b --ckpt_path ./bitmamba_1b.msgpack --output_name bitmamba_1b.bin --embed-dtype fp16
+
+# Or shrink an existing .bin on disk (615 MB -> 321 MB with INT8 embeddings):
+python3 scripts/export_bin.py --repack-embed-bin bitmamba_1b.bin --embed-dtype int8 --output_name bitmamba_1b_i8.bin
 ```
 
 #### Example for 250M version:

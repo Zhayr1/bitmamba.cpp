@@ -1,123 +1,184 @@
 #include "bitmamba/model.h"
 #include "bitmamba/kernels.h"
-#include "bitmamba/quantization.h"
-#include <fstream>
-#include <iostream>
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
-#include <algorithm>
+#include <fstream>
+#include <iostream>
 #include <random>
-#include <immintrin.h>
+
+#ifdef _WIN32
+  #define NOMINMAX
+  #include <windows.h>
+#else
+  #include <fcntl.h>
+  #include <sys/mman.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
+#endif
 
 namespace bitmamba {
 
     // -----------------------------------------------------------------------
-    // Private helpers
+    // Cross-platform MmapFile
     // -----------------------------------------------------------------------
+    MmapFile::~MmapFile() { close(); }
 
-    struct TokenProb { int id; float val; };
+    bool MmapFile::open(const std::string& path) {
+        close();
+#ifdef _WIN32
+        HANDLE hf = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER fsz;
+        if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart <= 0) { CloseHandle(hf); return false; }
+        HANDLE hm = CreateFileMappingA(hf, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!hm) { CloseHandle(hf); return false; }
+        void* p = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+        if (!p) { CloseHandle(hm); CloseHandle(hf); return false; }
+        hFile = hf;
+        hMap  = hm;
+        data  = static_cast<uint8_t*>(p);
+        size  = static_cast<size_t>(fsz.QuadPart);
+        return true;
+#else
+        int f = ::open(path.c_str(), O_RDONLY);
+        if (f < 0) return false;
+        struct stat st;
+        if (fstat(f, &st) != 0 || st.st_size <= 0) { ::close(f); return false; }
+        void* p = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, f, 0);
+        if (p == MAP_FAILED) { ::close(f); return false; }
+        fd   = f;
+        data = static_cast<uint8_t*>(p);
+        size = (size_t)st.st_size;
+        return true;
+#endif
+    }
 
-    static int sample_advanced(std::vector<float>& logits, float temp,
-                               float min_p, float top_p, int top_k) {
-        int vocab_size = logits.size();
-        if (temp < 0.05f) { // Greedy
-            int best = 0; float max_l = -1e9;
-            for (int i = 0; i < vocab_size; ++i)
+    void MmapFile::close() {
+#ifdef _WIN32
+        if (data)  { UnmapViewOfFile(data); data = nullptr; }
+        if (hMap)  { CloseHandle(static_cast<HANDLE>(hMap));  hMap  = nullptr; }
+        if (hFile) { CloseHandle(static_cast<HANDLE>(hFile)); hFile = nullptr; }
+        size = 0;
+#else
+        if (data && size > 0) { munmap(data, size); }
+        if (fd >= 0) { ::close(fd); fd = -1; }
+        data = nullptr;
+        size = 0;
+#endif
+    }
+
+    // -----------------------------------------------------------------------
+    // Fast Logit-Threshold Sampling (avoids sorting 50k tail tokens)
+    // -----------------------------------------------------------------------
+    int BitMambaModel::sample_logits(float* logits, float temp,
+                                     float min_p, float top_p, int top_k) {
+        const int vocab_size = config.vocab_size;
+
+        if (temp < 0.05f) {
+            int best = 0;
+            float max_l = logits[0];
+            for (int i = 1; i < vocab_size; ++i) {
                 if (logits[i] > max_l) { max_l = logits[i]; best = i; }
+            }
             return best;
         }
-        for (int i = 0; i < vocab_size; ++i) logits[i] /= temp;
-        float max_logit = -1e9;
-        for (float l : logits) if (l > max_logit) max_logit = l;
-        double sum_exp = 0.0;
-        static std::vector<TokenProb> probs;
-        probs.resize(vocab_size);
-        for (int i = 0; i < vocab_size; ++i) {
-            probs[i].id = i;
-            probs[i].val = expf(logits[i] - max_logit);
-            sum_exp += probs[i].val;
-        }
-        for (int i = 0; i < vocab_size; ++i) probs[i].val /= sum_exp;
 
-        // top_k is a hard upper bound on the final n_probs, and min_p/top_p only
-        // shrink it further — so the sampled set always lies within the top
-        // top_k by probability. We therefore only need those sorted; min_p/top_p
-        // applied over that prefix yield a result identical to sorting all
-        // vocab_size entries. Falls back to a full sort when top_k is unset.
-        auto cmp = [](const TokenProb& a, const TokenProb& b) { return a.val > b.val; };
-        int sorted_len = vocab_size;
-        if (top_k > 0 && top_k < vocab_size) {
-            sorted_len = top_k;
-            std::partial_sort(probs.begin(), probs.begin() + sorted_len, probs.end(), cmp);
-        } else {
-            std::sort(probs.begin(), probs.begin() + vocab_size, cmp);
+        const float inv_temp = 1.0f / temp;
+        float max_l = logits[0];
+        for (int i = 1; i < vocab_size; ++i) {
+            if (logits[i] > max_l) max_l = logits[i];
         }
 
-        int n_probs = sorted_len;
+        float cutoff = max_l - 15.0f * temp;
         if (min_p > 0.0f) {
-            float thr = probs[0].val * min_p;
-            for (int i = 1; i < n_probs; ++i)
-                if (probs[i].val < thr) { n_probs = i; break; }
+            float min_p_cut = max_l + temp * logf(min_p);
+            if (min_p_cut > cutoff) cutoff = min_p_cut;
         }
+
+        sample_candidates_.clear();
+        double sum_exp = 0.0;
+        for (int i = 0; i < vocab_size; ++i) {
+            if (logits[i] >= cutoff) {
+                float p = expf((logits[i] - max_l) * inv_temp);
+                sample_candidates_.push_back({i, p});
+                sum_exp += p;
+            }
+        }
+        if (sample_candidates_.empty()) return 0;
+
+        const float inv_sum = (float)(1.0 / sum_exp);
+        for (auto& c : sample_candidates_) c.val *= inv_sum;
+
+        auto cmp_desc = [](const TokenProb& a, const TokenProb& b) { return a.val > b.val; };
+        int n_probs = (int)sample_candidates_.size();
+        if (top_k > 0 && top_k < n_probs && top_p >= 1.0f) {
+            std::nth_element(sample_candidates_.begin(),
+                             sample_candidates_.begin() + top_k,
+                             sample_candidates_.end(), cmp_desc);
+            n_probs = top_k;
+            std::sort(sample_candidates_.begin(), sample_candidates_.begin() + n_probs, cmp_desc);
+        } else {
+            std::sort(sample_candidates_.begin(), sample_candidates_.end(), cmp_desc);
+        }
+
         if (top_p < 1.0f) {
             double cs = 0.0;
             for (int i = 0; i < n_probs; ++i) {
-                cs += probs[i].val;
+                cs += sample_candidates_[i].val;
                 if (cs >= top_p) { n_probs = i + 1; break; }
             }
         }
         if (top_k > 0 && top_k < n_probs) n_probs = top_k;
 
         double new_sum = 0.0;
-        for (int i = 0; i < n_probs; ++i) new_sum += probs[i].val;
-        float r = ((float)rand() / (float)RAND_MAX) * new_sum;
+        for (int i = 0; i < n_probs; ++i) new_sum += sample_candidates_[i].val;
+
+        static thread_local std::mt19937 rng(
+            (uint32_t)std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        std::uniform_real_distribution<double> dist(0.0, new_sum);
+        double r = dist(rng);
+
         double cdf = 0.0;
         for (int i = 0; i < n_probs; ++i) {
-            cdf += probs[i].val;
-            if (r < cdf) return probs[i].id;
+            cdf += sample_candidates_[i].val;
+            if (r < cdf) return sample_candidates_[i].id;
         }
-        return probs[n_probs - 1].id;
+        return sample_candidates_[n_probs - 1].id;
     }
 
     // -----------------------------------------------------------------------
-    // BitMambaModel
+    // BitMambaModel constructor
     // -----------------------------------------------------------------------
-
     BitMambaModel::BitMambaModel(const std::string& path,
                                  int repeat_start,
                                  int repeat_end,
                                  int repeat_count) {
-        init_lut();
         load_from_bin(path);
         current_x.resize(config.d_model);
         next_x.resize(config.d_model);
+
+        int d_inner  = layers.empty() ? (config.d_model * 2) : layers[0].d_inner;
+        int proj_dim = layers.empty() ? (2 * d_inner + 3 * config.n_heads) : layers[0].in_proj.rows;
+        scratch.init(config.d_model, d_inner, proj_dim, config.vocab_size);
+        sample_candidates_.reserve(1024);
+
         build_execution_path(repeat_start, repeat_end, repeat_count);
     }
 
     // -----------------------------------------------------------------------
-    // build_execution_path
-    //
-    // Constructs execution_path (the ordered list of physical layer indices
-    // to call during forward_step) and allocates one MambaState per slot.
-    //
-    // Example — 32 layers, repeat_start=10, repeat_end=15:
-    //   Normal path  : 0,1,...,9,10,11,12,13,14,15,16,...,31   (32 steps)
-    //   After insert : 0,1,...,9,10,11,12,13,14,15,          <- first pass
-    //                           10,11,12,13,14,15,            <- repeated slice
-    //                                        16,...,31        (38 steps total)
-    //
-    // With repeat_start == -1 (default): path == [0..n_layers-1].
+    // build_execution_path (LLM Neuroanatomy / RYS)
     // -----------------------------------------------------------------------
     void BitMambaModel::build_execution_path(int repeat_start, int repeat_end,
                                              int repeat_count) {
         execution_path.clear();
         layer_states.clear();
 
-        // Build the base path: 0 → n_layers-1
         for (int i = 0; i < config.n_layers; ++i)
             execution_path.push_back(i);
 
-        // Insert the repeated slice repeat_count times right after repeat_end
         if (repeat_start >= 0 && repeat_end >= repeat_start
                 && repeat_end < config.n_layers && repeat_count > 0) {
             auto insert_pos = execution_path.begin() + repeat_end + 1;
@@ -126,11 +187,10 @@ namespace bitmamba {
                     insert_pos = execution_path.insert(insert_pos, i) + 1;
 
             std::cerr << "[RYS] Execution path size: " << execution_path.size()
-                      << " steps (layers " << repeat_start << "–"
-                      << repeat_end << " ×" << (repeat_count + 1) << ")\n";
+                      << " steps (layers " << repeat_start << "-"
+                      << repeat_end << " x" << (repeat_count + 1) << ")\n";
         }
 
-        // Allocate one independent MambaState per execution slot.
         layer_states.resize(execution_path.size());
         for (int i = 0; i < (int)execution_path.size(); ++i) {
             int li = execution_path[i];
@@ -139,298 +199,183 @@ namespace bitmamba {
     }
 
     // -----------------------------------------------------------------------
-    // load_from_bin
+    // load_from_bin (mmap + demand-paged embed + parallel SIMD-striped repack)
     // -----------------------------------------------------------------------
     void BitMambaModel::load_from_bin(const std::string& path) {
-        std::ifstream f(path, std::ios::binary);
-        if (!f.is_open()) {
-            std::cerr << "❌ Error: Cannot open file.\n";
+        if (!mmap_file_.open(path)) {
+            std::cerr << "Error: Cannot open/mmap file: " << path << "\n";
             exit(1);
         }
-        int magic;
-        f.read((char*)&magic, sizeof(int));
-        if (magic != 0x42495432) {
-            std::cerr << "❌ Error: Wrong format (need Packed .bin)\n";
-            exit(1);
-        }
-        f.read((char*)&config.vocab_size, sizeof(int));
-        f.read((char*)&config.d_model,    sizeof(int));
-        f.read((char*)&config.n_layers,   sizeof(int));
-        f.read((char*)&config.n_heads,    sizeof(int));
 
-        auto read_tensor = [&](Tensor& t) {
+        const uint8_t* ptr = mmap_file_.data;
+        const uint8_t* end = mmap_file_.data + mmap_file_.size;
+
+        auto read_val = [&](auto& dst) {
+            if (ptr + sizeof(dst) > end) {
+                std::cerr << "Error: Unexpected EOF while reading model.\n";
+                exit(1);
+            }
+            std::memcpy(&dst, ptr, sizeof(dst));
+            ptr += sizeof(dst);
+        };
+
+        int magic;
+        read_val(magic);
+        if (magic != 0x42495432) {
+            std::cerr << "Error: Wrong format (need Packed BitMamba-2 .bin)\n";
+            exit(1);
+        }
+        read_val(config.vocab_size);
+        read_val(config.d_model);
+        read_val(config.n_layers);
+        read_val(config.n_heads);
+
+#ifndef _WIN32
+        const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+        auto advise_random = [&](const uint8_t* start_ptr, size_t bytes) {
+            size_t start_off = (size_t)(start_ptr - mmap_file_.data);
+            size_t page_start = start_off & ~(page_size - 1);
+            madvise(mmap_file_.data + page_start, (start_off - page_start) + bytes, MADV_RANDOM);
+        };
+#else
+        auto advise_random = [&](const uint8_t*, size_t) {};
+#endif
+
+        auto read_tensor = [&](Tensor& t, bool is_embed) {
             int type;
-            f.read((char*)&type, sizeof(int));
+            read_val(type);
+            t.tensor_type = type;
+
             if (type == 2) {
                 t.is_bitnet = true;
-                f.read((char*)&t.rows,  sizeof(int));
-                f.read((char*)&t.cols,  sizeof(int));
-                f.read((char*)&t.scale, sizeof(float));
-                int packed_cols = (t.cols + 3) / 4;
-                int total_bytes = t.rows * packed_cols;
-                t.packed_data.resize(total_bytes + 64); // padding for SIMD
-                f.read((char*)t.packed_data.data(), total_bytes);
-            } else {
+                read_val(t.rows);
+                read_val(t.cols);
+                read_val(t.scale);
+                t.inv_scale = (t.scale != 0.0f) ? (1.0f / t.scale) : 1.0f;
+
+                const size_t packed_cols = (size_t)((t.cols + 3) / 4);
+                const size_t total_bytes = (size_t)t.rows * packed_cols;
+                if (ptr + total_bytes > end) { std::cerr << "Error: Unexpected EOF (BitNet)\n"; exit(1); }
+
+                t.striped_cols = ((t.cols + 127) / 128) * 128;
+                const size_t row_striped_bytes = (size_t)(t.striped_cols / 128) * 32;
+                t.striped_packed.allocate((size_t)t.rows * row_striped_bytes);
+
+                const uint8_t* src_base = ptr;
+                #pragma omp parallel for schedule(static)
+                for (int r = 0; r < t.rows; ++r) {
+                    repack_row_to_striped(src_base + (size_t)r * packed_cols,
+                                          t.cols,
+                                          t.striped_packed.ptr + (size_t)r * row_striped_bytes);
+                }
+                ptr += total_bytes;
+            } else if (type == 4) {
+                t.is_bitnet = false;
+                read_val(t.rows);
+                read_val(t.cols);
+                const size_t bytes = (size_t)t.rows * (size_t)t.cols * sizeof(uint16_t);
+                if (ptr + bytes > end) { std::cerr << "Error: Unexpected EOF (FP16)\n"; exit(1); }
+                t.fp16_mmap = reinterpret_cast<const uint16_t*>(ptr);
+                if (is_embed) advise_random(ptr, bytes);
+                ptr += bytes;
+            } else if (type == 5) {
+                t.is_bitnet = false;
+                read_val(t.rows);
+                read_val(t.cols);
+                const size_t bytes = (size_t)t.rows * (sizeof(float) + (size_t)t.cols);
+                if (ptr + bytes > end) { std::cerr << "Error: Unexpected EOF (INT8-row)\n"; exit(1); }
+                t.int8_mmap = ptr;
+                if (is_embed) advise_random(ptr, bytes);
+                ptr += bytes;
+            } else if (type == 0) {
                 t.is_bitnet = false;
                 int ndim;
-                f.read((char*)&ndim, sizeof(int));
-                int total_size = 1;
+                read_val(ndim);
+                size_t total_size = 1;
                 t.rows = 0; t.cols = 0;
                 for (int i = 0; i < ndim; i++) {
                     int d;
-                    f.read((char*)&d, sizeof(int));
-                    total_size *= d;
+                    read_val(d);
+                    total_size *= (size_t)d;
                     if (i == 0) t.rows = d;
                     if (i == 1) t.cols = d;
                 }
-                t.data.resize(total_size);
-                f.read((char*)t.data.data(), total_size * sizeof(float));
+                const size_t bytes = total_size * sizeof(float);
+                if (ptr + bytes > end) { std::cerr << "Error: Unexpected EOF (FP32)\n"; exit(1); }
+
+                if (is_embed) {
+                    t.fp32_mmap = reinterpret_cast<const float*>(ptr);
+                    advise_random(ptr, bytes);
+                } else {
+                    t.data.resize(total_size);
+                    std::memcpy(t.data.data(), ptr, bytes);
+                }
+                ptr += bytes;
+            } else {
+                std::cerr << "Error: Unsupported tensor type " << type << "\n";
+                exit(1);
             }
         };
 
-        read_tensor(embed);
+        read_tensor(embed, true);
+
+#ifndef _WIN32
+        const size_t after_embed_off = (size_t)(ptr - mmap_file_.data);
+        size_t layers_page_start = (after_embed_off + page_size - 1) & ~(page_size - 1);
+        if (layers_page_start < mmap_file_.size) {
+            madvise(mmap_file_.data + layers_page_start,
+                    mmap_file_.size - layers_page_start, MADV_SEQUENTIAL);
+        }
+#endif
+
         layers.resize(config.n_layers);
         for (int i = 0; i < config.n_layers; i++) {
-            // init_cache stores dims only; no state allocated here.
             layers[i].init_cache(config.d_model, config.n_heads);
-            read_tensor(layers[i].in_proj_norm); read_tensor(layers[i].in_proj);
-            read_tensor(layers[i].conv1d_w);     read_tensor(layers[i].conv1d_b);
-            read_tensor(layers[i].dt_bias);      read_tensor(layers[i].A_log);
-            read_tensor(layers[i].D);
-            read_tensor(layers[i].out_proj_norm); read_tensor(layers[i].out_proj);
+            read_tensor(layers[i].in_proj_norm,  false);
+            read_tensor(layers[i].in_proj,       false);
+            read_tensor(layers[i].conv1d_w,      false);
+            read_tensor(layers[i].conv1d_b,      false);
+            read_tensor(layers[i].dt_bias,       false);
+            read_tensor(layers[i].A_log,         false);
+            read_tensor(layers[i].D,             false);
+            read_tensor(layers[i].out_proj_norm, false);
+            read_tensor(layers[i].out_proj,      false);
+            layers[i].prepare_weights();
         }
-        read_tensor(norm_f);
-        read_tensor(lm_head_norm);
-        read_tensor(lm_head);
-        f.close();
+        read_tensor(norm_f,       false);
+        read_tensor(lm_head_norm, false);
+        read_tensor(lm_head,      false);
+
+#ifndef _WIN32
+        if (layers_page_start < mmap_file_.size) {
+            madvise(mmap_file_.data + layers_page_start,
+                    mmap_file_.size - layers_page_start, MADV_DONTNEED);
+        }
+#endif
     }
 
     // -----------------------------------------------------------------------
-    // forward_step — iterates execution_path, each slot uses its own state.
-    // -----------------------------------------------------------------------
-    int BitMambaModel::forward_step(int token,
-                                    const std::vector<int>& history,
-                                    float penalty,
-                                    float temp,
-                                    float min_p,
-                                    float top_p,
-                                    int top_k) {
-        std::memcpy(current_x.data(),
-                    &embed.data[token * config.d_model],
-                    config.d_model * sizeof(float));
-
-        // Core loop: use execution_path so repeated layer indices are handled
-        // transparently — each slot i has its own layer_states[i].
-        // LoRA slots are looked up by PHYSICAL layer index so a repeated slice
-        // (RYS) reuses the same adapter weights consistently.
-        for (int i = 0; i < (int)execution_path.size(); ++i) {
-            int li = execution_path[i];
-            const LoraSlot* lin  = lora.get(li, LORA_TARGET_IN);
-            const LoraSlot* lout = lora.get(li, LORA_TARGET_OUT);
-            layers[li].step(current_x, next_x, layer_states[i],
-                            lin, lout, lora.scale);
-            for (int j = 0; j < config.d_model; ++j)
-                current_x[j] += next_x[j];
-        }
-
-        // Reusable scratch (decode loop is serial here). Exact sizes — both are
-        // passed on to routines that read .size() as a dimension.
-        static std::vector<float> final_feat;
-        final_feat.resize(config.d_model);
-        rms_norm(current_x, norm_f, final_feat);
-
-        static std::vector<float> logits;
-        logits.resize(config.vocab_size);
-        bitlinear_forward(final_feat, lm_head, lm_head_norm, logits);
-
-        // Repetition penalty
-        static const std::vector<int> protected_tokens = {50256, 198, 628, 13};
-        for (int past_token : history) {
-            bool is_prot = false;
-            for (int p : protected_tokens) if (p == past_token) { is_prot = true; break; }
-            if (!is_prot && past_token < config.vocab_size) {
-                if (logits[past_token] > 0) logits[past_token] /= penalty;
-                else logits[past_token] *= penalty;
-            }
-        }
-
-        return sample_advanced(logits, temp, min_p, top_p, top_k);
-    }
-
-    // -----------------------------------------------------------------------
-    // prefill_step — embed + layer loop only. ~8-12% faster than forward_step
-    // because it skips the lm_head matmul, repetition penalty, and sampling
-    // (all of which produce a token id that prefill throws away anyway).
-    // -----------------------------------------------------------------------
-    void BitMambaModel::prefill_step(int token) {
-        std::memcpy(current_x.data(),
-                    &embed.data[token * config.d_model],
-                    config.d_model * sizeof(float));
-
-        for (int i = 0; i < (int)execution_path.size(); ++i) {
-            int li = execution_path[i];
-            const LoraSlot* lin  = lora.get(li, LORA_TARGET_IN);
-            const LoraSlot* lout = lora.get(li, LORA_TARGET_OUT);
-            layers[li].step(current_x, next_x, layer_states[i],
-                            lin, lout, lora.scale);
-            for (int j = 0; j < config.d_model; ++j)
-                current_x[j] += next_x[j];
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // prefill_sequence — layer-major batched prefill.
-    //
-    // For each layer l, runs prefill_block on all T tokens. The block does the
-    // in_proj BitLinear in a single batched call (weights read once), then the
-    // sequential conv+SSM scan per token, then the out_proj BitLinear batched.
-    // After each layer the residual stream is updated in place.
-    // -----------------------------------------------------------------------
-    void BitMambaModel::prefill_sequence(const std::vector<int>& tokens) {
-        const int T = (int)tokens.size();
-        if (T == 0) return;
-
-        const int d_model = config.d_model;
-
-        // Ensure the four scratch buffers are at least [T × …] in capacity.
-        // First-call (or growth) reallocates; subsequent prefills reuse the
-        // same memory so glibc malloc doesn't lock the arena per layer.
-        if (T > prefill_capacity_T) {
-            int d_in_proj_max = 0, d_inner_max = 0;
-            for (const auto& l : layers) {
-                if (l.in_proj.rows > d_in_proj_max) d_in_proj_max = l.in_proj.rows;
-                if (l.d_inner       > d_inner_max)   d_inner_max  = l.d_inner;
-            }
-            prefill_X_buf   .assign((size_t)T * d_model,       0.0f);
-            prefill_OUT_buf .assign((size_t)T * d_model,       0.0f);
-            prefill_proj_buf.assign((size_t)T * d_in_proj_max, 0.0f);
-            prefill_y_buf   .assign((size_t)T * d_inner_max,   0.0f);
-            prefill_capacity_T = T;
-        }
-        float* X   = prefill_X_buf.data();
-        float* OUT = prefill_OUT_buf.data();
-
-        // Gather embeddings into the [T × d_model] X buffer.
-        for (int t = 0; t < T; ++t) {
-            std::memcpy(X + (size_t)t * d_model,
-                        &embed.data[tokens[t] * d_model],
-                        d_model * sizeof(float));
-        }
-
-        // Iterate execution_path (so RYS is honored): each slot has its own state.
-        for (int i = 0; i < (int)execution_path.size(); ++i) {
-            int li = execution_path[i];
-            const LoraSlot* lin  = lora.get(li, LORA_TARGET_IN);
-            const LoraSlot* lout = lora.get(li, LORA_TARGET_OUT);
-            layers[li].prefill_block(X, T, OUT,
-                                     prefill_proj_buf.data(),
-                                     prefill_y_buf.data(),
-                                     layer_states[i],
-                                     lin, lout, lora.scale);
-            // Residual add: X += OUT  (in-place, parallel across tokens)
-            #pragma omp parallel for
-            for (int t = 0; t < T; ++t) {
-                float* xt = X   + (size_t)t * d_model;
-                float* ot = OUT + (size_t)t * d_model;
-                int j = 0;
-                for (; j <= d_model - 8; j += 8) {
-                    __m256 vx = _mm256_loadu_ps(xt + j);
-                    __m256 vo = _mm256_loadu_ps(ot + j);
-                    _mm256_storeu_ps(xt + j, _mm256_add_ps(vx, vo));
-                }
-                for (; j < d_model; ++j) xt[j] += ot[j];
-            }
-        }
-
-        // Keep current_x aligned with the LAST token's hidden state so the
-        // following per-token generation call has the correct starting context.
-        // (The recurrent state in layer_states is already correct.)
-        std::memcpy(current_x.data(),
-                    X + (size_t)(T - 1) * d_model,
-                    d_model * sizeof(float));
-    }
-
-    // -----------------------------------------------------------------------
-    // compute_log_prob
-    // Runs a forward pass on input_token (using current layer_states),
-    // then computes softmax and returns:
-    //   {rank (0-indexed), log_prob}  of target_token.
-    // A rank of 0 means the target is the argmax prediction.
-    // log_prob is always <= 0  (higher = more probable).
-    // -----------------------------------------------------------------------
-    std::pair<int, float> BitMambaModel::compute_log_prob(int input_token,
-                                                          int target_token) {
-        // --- Forward pass (same structure as forward_step, no penalty) ---
-        std::memcpy(current_x.data(),
-                    &embed.data[input_token * config.d_model],
-                    config.d_model * sizeof(float));
-
-        for (int i = 0; i < (int)execution_path.size(); ++i) {
-            int li = execution_path[i];
-            const LoraSlot* lin  = lora.get(li, LORA_TARGET_IN);
-            const LoraSlot* lout = lora.get(li, LORA_TARGET_OUT);
-            layers[li].step(current_x, next_x, layer_states[i],
-                            lin, lout, lora.scale);
-            for (int j = 0; j < config.d_model; ++j)
-                current_x[j] += next_x[j];
-        }
-
-        std::vector<float> final_feat(config.d_model);
-        rms_norm(current_x, norm_f, final_feat);
-
-        std::vector<float> logits(config.vocab_size);
-        bitlinear_forward(final_feat, lm_head, lm_head_norm, logits);
-
-        // --- Numerically stable softmax ---
-        float max_l = *std::max_element(logits.begin(), logits.end());
-        double sum_exp = 0.0;
-        std::vector<float> probs(config.vocab_size);
-        for (int i = 0; i < config.vocab_size; ++i) {
-            probs[i] = expf(logits[i] - max_l);
-            sum_exp += probs[i];
-        }
-        for (int i = 0; i < config.vocab_size; ++i) probs[i] /= (float)sum_exp;
-
-        // --- Log-prob and rank of target_token ---
-        float target_prob = probs[target_token];
-        float log_prob    = logf(target_prob + 1e-10f);  // avoid log(0)
-
-        int rank = 0;
-        for (int i = 0; i < config.vocab_size; ++i)
-            if (i != target_token && probs[i] > target_prob) ++rank;
-
-        return {rank, log_prob};
-    }
-
-    // -----------------------------------------------------------------------
-    // load_lora — load a .lora.bin file and validate shapes against this model.
+    // load_lora — load a .lora.bin file and validate shapes against this model
     // -----------------------------------------------------------------------
     void BitMambaModel::load_lora(const std::string& path) {
         load_lora_bin(path, lora);
 
         if (lora.n_layers != config.n_layers) {
-            std::cerr << "❌ Error: LoRA n_layers=" << lora.n_layers
+            std::cerr << "Error: LoRA n_layers=" << lora.n_layers
                       << " does not match model n_layers=" << config.n_layers << "\n";
             std::exit(1);
         }
-        // Verify per-slot shapes match base projection dimensions.
         for (int li = 0; li < config.n_layers; ++li) {
             const LoraSlot& sin  = lora.slots[li][LORA_TARGET_IN];
             const LoraSlot& sout = lora.slots[li][LORA_TARGET_OUT];
             if (sin.out_features != layers[li].in_proj.rows ||
                 sin.in_features  != layers[li].in_proj.cols) {
-                std::cerr << "❌ Error: LoRA W_in shape mismatch at layer " << li
-                          << " (lora=" << sin.out_features << "x" << sin.in_features
-                          << ", base=" << layers[li].in_proj.rows << "x"
-                          << layers[li].in_proj.cols << ")\n";
+                std::cerr << "Error: LoRA W_in shape mismatch at layer " << li << "\n";
                 std::exit(1);
             }
             if (sout.out_features != layers[li].out_proj.rows ||
                 sout.in_features  != layers[li].out_proj.cols) {
-                std::cerr << "❌ Error: LoRA W_out shape mismatch at layer " << li
-                          << " (lora=" << sout.out_features << "x" << sout.in_features
-                          << ", base=" << layers[li].out_proj.rows << "x"
-                          << layers[li].out_proj.cols << ")\n";
+                std::cerr << "Error: LoRA W_out shape mismatch at layer " << li << "\n";
                 std::exit(1);
             }
         }
@@ -439,12 +384,195 @@ namespace bitmamba {
     }
 
     // -----------------------------------------------------------------------
-    // reset_states — zeroes all conv_state and ssm_state buffers.
+    // Internal layer passes (honors RYS execution_path + optional LoRA)
     // -----------------------------------------------------------------------
+    void BitMambaModel::run_layers_single(int token) {
+        if (token < 0 || token >= config.vocab_size) token = 0;
+        embed_lookup(embed, token, config.d_model, current_x.data());
+
+        const int d_model = config.d_model;
+        float* cur = current_x.data();
+        float* nxt = next_x.data();
+
+        for (int i = 0; i < (int)execution_path.size(); ++i) {
+            int li = execution_path[i];
+            const LoraSlot* lin  = lora.get(li, LORA_TARGET_IN);
+            const LoraSlot* lout = lora.get(li, LORA_TARGET_OUT);
+            layers[li].step_ptr(cur, nxt, layer_states[i], scratch, lin, lout, lora.scale);
+            for (int j = 0; j < d_model; ++j) cur[j] += nxt[j];
+        }
+    }
+
+    void BitMambaModel::run_layers_batch(const int32_t* tokens, int T) {
+        const int d_model = config.d_model;
+        float* cur = scratch.batch_cur_x;
+        float* nxt = scratch.batch_next_x;
+
+        for (int t = 0; t < T; ++t) {
+            int tok = tokens[t];
+            if (tok < 0 || tok >= config.vocab_size) tok = 0;
+            embed_lookup(embed, tok, d_model, cur + (size_t)t * d_model);
+        }
+
+        const int total_elems = T * d_model;
+        for (int i = 0; i < (int)execution_path.size(); ++i) {
+            int li = execution_path[i];
+            const LoraSlot* lin  = lora.get(li, LORA_TARGET_IN);
+            const LoraSlot* lout = lora.get(li, LORA_TARGET_OUT);
+            layers[li].step_batch(cur, T, nxt, layer_states[i], scratch, lin, lout, lora.scale);
+            for (int j = 0; j < total_elems; ++j) cur[j] += nxt[j];
+        }
+
+        std::memcpy(current_x.data(), cur + (size_t)(T - 1) * d_model, (size_t)d_model * sizeof(float));
+    }
+
+    // -----------------------------------------------------------------------
+    // Prefill APIs (skip lm_head & sampling completely)
+    // -----------------------------------------------------------------------
+    void BitMambaModel::prefill_step(int token) {
+        run_layers_single(token);
+    }
+
+    void BitMambaModel::prefill_tokens(const int32_t* tokens, size_t count) {
+        size_t pos = 0;
+        while (pos < count) {
+            int T = (int)std::min<size_t>(ScratchBuffer::MAX_BATCH_TILE, count - pos);
+            if (T >= 2) {
+                run_layers_batch(tokens + pos, T);
+            } else {
+                run_layers_single(tokens[pos]);
+            }
+            pos += (size_t)T;
+        }
+    }
+
+    void BitMambaModel::prefill_sequence(const std::vector<int>& tokens) {
+        if (tokens.empty()) return;
+        prefill_tokens(tokens.data(), tokens.size());
+    }
+
+    // -----------------------------------------------------------------------
+    // forward_step — single-token autoregressive decode (zero heap allocs)
+    // -----------------------------------------------------------------------
+    int BitMambaModel::forward_step(int token,
+                                    const std::vector<int>& history,
+                                    float penalty,
+                                    float temp,
+                                    float min_p,
+                                    float top_p,
+                                    int top_k) {
+        run_layers_single(token);
+
+        rms_norm_ptr(current_x.data(), norm_f.fp32_ptr(), config.d_model, scratch.final_feat);
+        bitlinear_forward_ptr(scratch.final_feat, lm_head, lm_head_norm, scratch.logits, scratch);
+
+        if (penalty != 1.0f && !history.empty()) {
+            uint32_t stamp = ++scratch.current_stamp;
+            if (stamp == 0) {
+                std::memset(scratch.penalty_stamp, 0, (size_t)config.vocab_size * sizeof(uint32_t));
+                stamp = ++scratch.current_stamp;
+            }
+            static constexpr int protected_tokens[4] = {50256, 198, 628, 13};
+            for (int p : protected_tokens) {
+                if (p < config.vocab_size) scratch.penalty_stamp[p] = stamp;
+            }
+            for (int past_token : history) {
+                if (past_token >= 0 && past_token < config.vocab_size &&
+                    scratch.penalty_stamp[past_token] != stamp) {
+                    scratch.penalty_stamp[past_token] = stamp;
+                    if (scratch.logits[past_token] > 0.0f) scratch.logits[past_token] /= penalty;
+                    else scratch.logits[past_token] *= penalty;
+                }
+            }
+        }
+
+        return sample_logits(scratch.logits, temp, min_p, top_p, top_k);
+    }
+
+    // -----------------------------------------------------------------------
+    // compute_log_prob — single-token rank + log-probability
+    // -----------------------------------------------------------------------
+    std::pair<int, float> BitMambaModel::compute_log_prob(int input_token,
+                                                          int target_token) {
+        run_layers_single(input_token);
+
+        rms_norm_ptr(current_x.data(), norm_f.fp32_ptr(), config.d_model, scratch.final_feat);
+        bitlinear_forward_ptr(scratch.final_feat, lm_head, lm_head_norm, scratch.logits, scratch);
+
+        int rank = 0;
+        float log_prob = 0.0f;
+        compute_softmax_rank_logprob(scratch.logits, config.vocab_size, target_token, rank, log_prob);
+        return {rank, log_prob};
+    }
+
+    // -----------------------------------------------------------------------
+    // compute_sequence_log_prob — batched tiled evaluation for PPL / logprob
+    // -----------------------------------------------------------------------
+    double BitMambaModel::compute_sequence_log_prob(const int32_t* tokens, size_t count,
+                                                    int window_size,
+                                                    bool show_progress) {
+        if (count < 2) return 0.0;
+        const size_t total_steps = count - 1;
+        const int d_model = config.d_model;
+        const int vocab   = config.vocab_size;
+
+        double total_lp = 0.0;
+        size_t pos = 0;
+        size_t next_progress = 100;
+
+        while (pos < total_steps) {
+            if (window_size > 0 && pos > 0 && (pos % (size_t)window_size) == 0) {
+                reset_states();
+            }
+
+            size_t max_tile = std::min<size_t>(ScratchBuffer::MAX_BATCH_TILE, total_steps - pos);
+            if (window_size > 0) {
+                size_t dist_to_reset = (size_t)window_size - (pos % (size_t)window_size);
+                max_tile = std::min(max_tile, dist_to_reset);
+            }
+            int T = (int)max_tile;
+
+            if (T == 1) {
+                auto [rank, lp] = compute_log_prob(tokens[pos], tokens[pos + 1]);
+                (void)rank;
+                total_lp += (double)lp;
+            } else {
+                run_layers_batch(tokens + pos, T);
+
+                const float* nf = norm_f.fp32_ptr();
+                for (int t = 0; t < T; ++t) {
+                    rms_norm_ptr(scratch.batch_cur_x + (size_t)t * d_model,
+                                 nf, d_model,
+                                 scratch.batch_next_x + (size_t)t * d_model);
+                }
+
+                bitlinear_forward_batch(scratch.batch_next_x, T, lm_head, lm_head_norm,
+                                        scratch.batch_logits, scratch);
+
+                for (int t = 0; t < T; ++t) {
+                    int rank = 0;
+                    float lp = 0.0f;
+                    compute_softmax_rank_logprob(scratch.batch_logits + (size_t)t * vocab,
+                                                 vocab, tokens[pos + t + 1], rank, lp);
+                    (void)rank;
+                    total_lp += (double)lp;
+                }
+            }
+
+            pos += (size_t)T;
+            if (show_progress && pos >= next_progress) {
+                std::cerr << "[INFO] Processed " << pos << "/" << total_steps
+                          << " tokens. Current PPL: " << exp(-total_lp / (double)pos) << "\r";
+                while (next_progress <= pos) next_progress += 100;
+            }
+        }
+
+        return total_lp;
+    }
+
     void BitMambaModel::reset_states() {
         for (auto& s : layer_states) {
-            std::fill(s.conv_state.begin(), s.conv_state.end(), 0.0f);
-            std::fill(s.ssm_state.begin(), s.ssm_state.end(), 0.0f);
+            s.reset();
         }
     }
 
