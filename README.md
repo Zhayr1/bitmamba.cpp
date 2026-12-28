@@ -7,12 +7,33 @@ This library is designed for efficient inference using **BitMamba2** models with
 [![Hugging Face 1B](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-1B%20Model-FFD21E)](https://huggingface.co/Zhayr1/BitMamba-2-1B)
 [![Hugging Face 255M](https://img.shields.io/badge/%F0%9F%A4%97%20Weights-255M%20Model-FFD21E)](https://huggingface.co/Zhayr1/BitMamba-2-0.25B)
 
-## Performance (Intel Core i3-12100F, 4 physical cores, CPU-only)
+## Performance
+
+### Desktop CPU (Intel Core i3-12100F, 4 physical cores, `-DBITMAMBA_ISA=native`)
 
 | Model | Decode Speed | Batched Prefill / PPL | Peak Resident RAM (`mmap`) | Disk Size (FP32 / INT8 embed) |
 |---|---:|---:|---:|---:|
 | **BitMamba-2 255M** | **~510–616 tok/s** | **~2,190 tok/s** | **~60–63 MB** | 247 MB / 100 MB |
 | **BitMamba-2 1B** | **~139–140 tok/s** | **~600 tok/s** | **~233–238 MB** | 615 MB / 321 MB |
+
+### Cloud Free Tier (Hugging Face Spaces — CPU Basic, 2 vCPU / 16 GB RAM)
+
+Measured live on HF Spaces' free **CPU Basic** tier (`2 vCPU · 16 GB RAM`) with portable AVX2 build and full sampling (`temp=0.7, penalty=1.1, min_p=0.05, top_p=0.9, top_k=40, max_tokens=200`):
+
+| Model | Decode Speed | Peak Speed | Peak Resident RAM (`mmap`) | Total Time |
+|---|---:|---:|---:|---:|
+| **BitMamba-2 1B** *(200 tok)* | **43.23 tok/s** | 45.30 tok/s | **243.4 MB** *(230.8 MB loaded)* | 4.63 s |
+| **BitMamba-2 255M** *(169 tok)* | **58.52 tok/s** | 68.77 tok/s | **67.0 MB** *(56.3 MB loaded)* | 2.89 s |
+
+**Reference HF Spaces configuration:**
+```bash
+# Build (portable AVX2 for shared cloud x86 CPUs)
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DBITMAMBA_ISA=avx2 && cmake --build build -j
+
+# Runtime environment (matches 2 vCPU container quota to avoid OpenMP oversubscription)
+OMP_NUM_THREADS=2 OMP_PROC_BIND=close OMP_PLACES=cores OMP_WAIT_POLICY=ACTIVE \
+  ./bitmamba bitmamba_1b.bin "Hola" tokenizer 0.7 1.1 0.05 0.9 40 200 bench
+```
 
 ### Engine Highlights
 - **SIMD-striped 2-bit ternary GEMV/GEMM:** Repacks 2-bit weights at load time into 64-byte-aligned blocks for shuffle-free 4-row unrolled **AVX-VNNI** (`vpdpbusd`), **AVX2** (`vpmaddubsw`), **ARM64 NEON** (`vdotq_s32` dotprod + fallback), and portable scalar C++ execution.
